@@ -1,0 +1,30 @@
+# 加到 HA 仪表盘（任意“手动 YAML 卡片”里），不是 package 文件。
+# 实体会在 ESP-01S OTA 后自动出现；Mega 的 STAT 固件也必须上传。
+type: entities
+title: LED Clock 状态
+state_color: true
+entities:
+  - entity: number.led_clock_brightness
+    name: 调节亮度
+    icon: mdi:brightness-6
+  - entity: button.led_clock_weather_refresh
+    name: 校准天气
+    icon: mdi:weather-refresh
+  - entity: binary_sensor.led_clock_status_online
+    name: 屏幕状态在线
+  - entity: binary_sensor.led_clock_screen_on
+    name: 屏幕开关
+  - entity: sensor.led_clock_brightness
+    name: 当前亮度
+  - entity: sensor.led_clock_temperature
+    name: DS3231 温度
+  - entity: text_sensor.led_clock_time_source
+    name: 时间来源
+  - entity: text_sensor.led_clock_holiday_schedule
+    name: 今日日程
+  - entity: text_sensor.led_clock_festival
+    name: 今日节日
+  - entity: text_sensor.led_clock_festival_mode
+    name: 节日模式
+  - entity: binary_sensor.led_clock_pir_disabled
+    name: PIR 已禁用

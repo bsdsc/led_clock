@@ -1,0 +1,345 @@
+# ESPHome firmware: ESP-01S as a WiFi -> Mega Serial1 bridge.
+# Flash with a 3.3V USB-TTL / ESP-01S downloader (GPIO0 to GND while flashing).
+#
+# HA exposes a button "LED Clock Wake 30s". Pressing it sends "ON 30\n"
+# on GPIO1 (TX) to the Mega's D19 (RX1). The Mega's ON command keeps the
+# panel on for 30 seconds.
+
+esphome:
+  name: led-clock-bridge
+  friendly_name: LED Clock Bridge
+
+esp8266:
+  board: esp01_1m
+
+globals:
+  - id: stat_last_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: mega_screen_state
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mega_pir_disabled_state
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mega_status_online_state
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mega_brightness_state
+    type: float
+    restore_value: no
+    initial_value: '4.5'
+
+# UART0 (GPIO1/GPIO3) is used for the Mega link, so disable logger UART.
+logger:
+  baud_rate: 0
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  actions:
+    # Used by tools/homeassistant_holiday_sync.yaml; command is an ASCII line
+    # such as "SYNC 2026-12-13 20:00:00", "HOLR 1" or "ON 30".
+    - action: send_command
+      variables:
+        command: string
+      then:
+        - uart.write:
+            id: mega_uart
+            data: !lambda |-
+              std::vector<uint8_t> out(command.begin(), command.end());
+              out.push_back('\n');
+              return out;
+    # Manual "sync now" button/service.  The daily 04:00 schedule also uses
+    # the same timestamp format.
+    - action: sync_time
+      then:
+        - uart.write:
+            id: mega_uart
+            data: !lambda |-
+              auto t = id(sntp_time).now();
+              char buf[32];
+              snprintf(buf, sizeof(buf),
+                       "SYNC %04d-%02d-%02d %02d:%02d:%02d\n",
+                       t.year, t.month, t.day_of_month,
+                       t.hour, t.minute, t.second);
+              std::string s(buf);
+              return std::vector<uint8_t>(s.begin(), s.end());
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "LED-Clock-Fallback"
+    password: "12345678"
+
+captive_portal:
+
+# SNTP is the clock source for the automatic sync.  The ESP-01S only sends
+# the formatted line over UART; it does not need to parse JSON or run TLS.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Asia/Shanghai
+    servers:
+      - ntp.aliyun.com
+      - cn.pool.ntp.org
+    on_time:
+      # Every day at 04:00 local time (Ningbo / Asia/Shanghai).
+      - hours: 4
+        minutes: 0
+        seconds: 0
+        then:
+          - uart.write:
+              id: mega_uart
+              data: !lambda |-
+                auto t = id(sntp_time).now();
+                char buf[32];
+                snprintf(buf, sizeof(buf),
+                         "SYNC %04d-%02d-%02d %02d:%02d:%02d\n",
+                         t.year, t.month, t.day_of_month,
+                         t.hour, t.minute, t.second);
+                std::string s(buf);
+                return std::vector<uint8_t>(s.begin(), s.end());
+
+uart:
+  id: mega_uart
+  tx_pin: GPIO1
+  rx_pin: GPIO3
+  baud_rate: 115200
+
+# Serial heartbeat: every 60 s send "PING\n" so the Mega knows the ESPHome
+# bridge is alive.  The Mega answers silently; it only refreshes the bridge
+# heartbeat, clears the ESP lamp and keeps the sixth status pixel off.
+interval:
+  - interval: 60s
+    startup_delay: 2s
+    then:
+      - uart.write:
+          id: mega_uart
+          data: [0x50, 0x49, 0x4E, 0x47, 0x0A]
+  - interval: 5s
+    startup_delay: 4s
+    then:
+      - uart.write:
+          id: mega_uart
+          data: [0x53, 0x54, 0x41, 0x54, 0x0A]   # STAT\n
+  - interval: 200ms
+    then:
+      - lambda: |-
+          static char line[160];
+          static uint8_t pos = 0;
+
+          while (id(mega_uart).available() > 0) {
+            uint8_t c;
+            if (!id(mega_uart).read_byte(&c)) break;
+            if (c == '\r') continue;
+            if (c != '\n') {
+              if (pos < sizeof(line) - 1) line[pos++] = (char)c;
+              continue;
+            }
+            line[pos] = 0;
+            pos = 0;
+            if (strncmp(line, "STAT|", 5) != 0) continue;
+
+            int src = 0, temp = -99, tempok = 0, bright = 0;
+            int screen = 0, pir = 1, sched = 0, fest = 0, fmode = 0;
+            char *tok = strtok(line + 5, "|");
+            while (tok != nullptr) {
+              if (!strncmp(tok, "src=", 4)) src = atoi(tok + 4);
+              else if (!strncmp(tok, "temp=", 5)) temp = atoi(tok + 5);
+              else if (!strncmp(tok, "tempok=", 7)) tempok = atoi(tok + 7);
+              else if (!strncmp(tok, "bright=", 7)) bright = atoi(tok + 7);
+              else if (!strncmp(tok, "screen=", 7)) screen = atoi(tok + 7);
+              else if (!strncmp(tok, "pir=", 4)) pir = atoi(tok + 4);
+              else if (!strncmp(tok, "sched=", 6)) sched = atoi(tok + 6);
+              else if (!strncmp(tok, "fest=", 5)) fest = atoi(tok + 5);
+              else if (!strncmp(tok, "festmode=", 9)) fmode = atoi(tok + 9);
+              tok = strtok(nullptr, "|");
+            }
+
+            id(stat_last_ms) = millis();
+            id(mega_status_online_state) = true;
+            id(mega_screen_state) = screen != 0;
+            id(mega_pir_disabled_state) = pir == 0;
+            id(mega_status_online).publish_state(true);
+            id(mega_brightness_state) = bright / 10.0f;
+            id(mega_brightness).publish_state(bright / 10.0f);
+            id(mega_brightness_control).publish_state(bright / 10.0f);
+            if (tempok && temp != -99)
+              id(mega_temperature).publish_state((float)temp);
+            else
+              id(mega_temperature).publish_state(NAN);
+            id(mega_screen_on).publish_state(screen != 0);
+            id(mega_pir_disabled).publish_state(pir == 0);
+
+            switch (src) {
+              case 0: id(mega_time_source).publish_state(std::string("Mega millis")); break;
+              case 1: id(mega_time_source).publish_state(std::string("DS3231 RTC")); break;
+              case 2: id(mega_time_source).publish_state(std::string("RTC 待校时")); break;
+              default: id(mega_time_source).publish_state(std::string("未知")); break;
+            }
+
+            switch (sched) {
+              case 0: id(mega_holiday_schedule).publish_state(std::string("自动-工作日")); break;
+              case 1: id(mega_holiday_schedule).publish_state(std::string("自动-节假日")); break;
+              case 2: id(mega_holiday_schedule).publish_state(std::string("手动-节假日")); break;
+              case 3: id(mega_holiday_schedule).publish_state(std::string("手动-工作日")); break;
+              case 4: id(mega_holiday_schedule).publish_state(std::string("远程-节假日")); break;
+              case 5: id(mega_holiday_schedule).publish_state(std::string("远程-工作日")); break;
+              case 6: id(mega_holiday_schedule).publish_state(std::string("测试-节假日")); break;
+              default: id(mega_holiday_schedule).publish_state(std::string("未知")); break;
+            }
+
+            switch (fest) {
+              case 0: id(mega_festival).publish_state(std::string("无")); break;
+              case 1: id(mega_festival).publish_state(std::string("元旦")); break;
+              case 2: id(mega_festival).publish_state(std::string("春节")); break;
+              case 3: id(mega_festival).publish_state(std::string("端午")); break;
+              case 4: id(mega_festival).publish_state(std::string("中秋")); break;
+              case 5: id(mega_festival).publish_state(std::string("国庆")); break;
+              case 6: id(mega_festival).publish_state(std::string("劳动")); break;
+              case 7: id(mega_festival).publish_state(std::string("测试")); break;
+              case 8: id(mega_festival).publish_state(std::string("圣诞")); break;
+              case 9: id(mega_festival).publish_state(std::string("1/1 生日")); break;
+              case 10: id(mega_festival).publish_state(std::string("1/2 生日")); break;
+              case 11: id(mega_festival).publish_state(std::string("1/3 生日")); break;
+              default: id(mega_festival).publish_state(std::string("未知")); break;
+            }
+
+            switch (fmode) {
+              case 0: id(mega_festival_mode).publish_state(std::string("自动")); break;
+              case 1: id(mega_festival_mode).publish_state(std::string("强制")); break;
+              case 2: id(mega_festival_mode).publish_state(std::string("FESTTEST")); break;
+              case 3: id(mega_festival_mode).publish_state(std::string("抑制")); break;
+              default: id(mega_festival_mode).publish_state(std::string("未知")); break;
+            }
+          }
+
+          if (id(stat_last_ms) != 0 &&
+              (uint32_t)(millis() - id(stat_last_ms)) > 15000) {
+            id(mega_status_online).publish_state(false);
+            id(mega_status_online_state) = false;
+            id(mega_brightness).publish_state(NAN);
+            id(mega_temperature).publish_state(NAN);
+            id(mega_screen_on).publish_state(false);
+            id(mega_pir_disabled).publish_state(false);
+            id(mega_holiday_schedule).publish_state(std::string("离线"));
+            id(mega_festival).publish_state(std::string("离线"));
+            id(mega_festival_mode).publish_state(std::string("离线"));
+            id(mega_time_source).publish_state(std::string("离线"));
+            id(stat_last_ms) = 0;
+          }
+
+number:
+  - platform: template
+    id: mega_brightness_control
+    name: "LED Clock Brightness"
+    min_value: 0.1
+    max_value: 10.0
+    step: 0.1
+    mode: slider
+    optimistic: false
+    lambda: |-
+      return id(mega_brightness_state);
+    set_action:
+      - lambda: |-
+          char cmd[20];
+          snprintf(cmd, sizeof(cmd), "DIM %.1f", x);
+          std::vector<uint8_t> out(cmd, cmd + strlen(cmd));
+          out.push_back('\n');
+          id(mega_uart).write_array(out.data(), out.size());
+          id(mega_brightness_state) = x;
+
+sensor:
+  - platform: template
+    id: mega_brightness
+    name: "LED Clock Brightness"
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: return NAN;
+  - platform: template
+    id: mega_temperature
+    name: "LED Clock Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    lambda: return NAN;
+
+binary_sensor:
+  - platform: template
+    id: mega_screen_on
+    name: "LED Clock Screen On"
+    icon: mdi:monitor
+    lambda: return id(mega_screen_state);
+  - platform: template
+    id: mega_pir_disabled
+    name: "LED Clock PIR Disabled"
+    icon: mdi:motion-sensor-off
+    lambda: return id(mega_pir_disabled_state);
+  - platform: template
+    id: mega_status_online
+    name: "LED Clock Status Online"
+    device_class: connectivity
+    lambda: return id(mega_status_online_state);
+
+text_sensor:
+  - platform: template
+    id: mega_holiday_schedule
+    name: "LED Clock Holiday Schedule"
+    icon: mdi:calendar
+    update_interval: never
+    lambda: return std::string();
+  - platform: template
+    id: mega_festival
+    name: "LED Clock Festival"
+    icon: mdi:party-popper
+    update_interval: never
+    lambda: return std::string();
+  - platform: template
+    id: mega_festival_mode
+    name: "LED Clock Festival Mode"
+    icon: mdi:party-popper
+    update_interval: never
+    lambda: return std::string();
+  - platform: template
+    id: mega_time_source
+    name: "LED Clock Time Source"
+    icon: mdi:clock-outline
+    update_interval: never
+    lambda: return std::string();
+
+button:
+  - platform: template
+    name: "LED Clock Wake 30s"
+    id: wake_30
+    on_press:
+      # ASCII: O N space 3 0 newline
+      - uart.write:
+          id: mega_uart
+          data: [0x4F, 0x4E, 0x20, 0x33, 0x30, 0x0A]
+  - platform: template
+    name: "LED Clock Sync Now"
+    on_press:
+      - uart.write:
+          id: mega_uart
+          data: !lambda |-
+            auto t = id(sntp_time).now();
+            char buf[32];
+            snprintf(buf, sizeof(buf),
+                     "SYNC %04d-%02d-%02d %02d:%02d:%02d\n",
+                     t.year, t.month, t.day_of_month,
+                     t.hour, t.minute, t.second);
+            std::string s(buf);
+            return std::vector<uint8_t>(s.begin(), s.end());

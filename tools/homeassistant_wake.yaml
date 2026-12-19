@@ -1,0 +1,25 @@
+# Home Assistant automation example.
+# Add it via Settings > Automations > Create automation > Edit in YAML,
+# or paste into automations.yaml and reload automations.
+#
+# The ESPHome device must already be added to Home Assistant.
+# Replace the entity_id with the button entity shown on the device page.
+
+alias: "LED Clock: wake screen for 30 seconds"
+description: "Trigger the ESP-01S bridge; the Mega turns the panel on for 30 s."
+mode: single
+
+trigger:
+  # Replace this with any trigger you want: motion, doorbell, dashboard button...
+  - platform: state
+    entity_id: input_boolean.led_clock_wake
+    to: "on"
+
+action:
+  - service: button.press
+    target:
+      entity_id: button.led_clock_wake_30s
+  - delay: "00:00:01"
+  - service: input_boolean.turn_off
+    target:
+      entity_id: input_boolean.led_clock_wake
